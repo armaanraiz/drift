@@ -1,0 +1,217 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Deployment target environment.
+        required: true
+        default: staging
+        type: choice
+        options:
+          - dev
+          - staging
+          - production
+      image_tag:
+        description: Optional image tag to deploy. Defaults to the selected commit SHA.
+        required: false
+        type: string
+      skip_shared_network_apply:
+        description: >
+          Skip the full shared VPC/NAT/endpoints Terraform apply. Default ON: routine app deploys should
+          not reconcile the shared VPC every run (that can destroy IGW/subnets while RDS still exists).
+          Turn OFF for first-time account setup or when intentionally changing network Terraform.
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: deploy-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    env:
+      AWS_REGION: ap-southeast-2
+      IMAGE_TAG: ${{ inputs.image_tag || github.sha }}
+      TF_VAR_auth_secret_key: ${{ secrets.AUTH_SECRET_KEY }}
+      TF_VAR_cors_origins: ${{ secrets.CORS_ORIGINS }}
+      TF_VAR_auth_access_token_ttl_minutes: ${{ vars.AUTH_ACCESS_TOKEN_TTL_MINUTES || 1440 }}
+      TF_VAR_cost_alert_email: ${{ secrets.COST_ALERT_EMAIL || vars.COST_ALERT_EMAIL }}
+      TF_VAR_terraform_state_bucket: ${{ secrets.TF_STATE_BUCKET || vars.TF_STATE_BUCKET }}
+      # Used by Makefile network targets (ECR bootstrap); must not reuse app-only TF_CLI_ARGS_init.
+      TF_LOCK_TABLE: ${{ secrets.TF_LOCK_TABLE || vars.TF_LOCK_TABLE }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install fonts for PDF reports (Unicode)
+        run: sudo apt-get update -qq && sudo apt-get install -y fonts-dejavu-core
+
+      - name: Resolve deployment settings
+        run: |
+          if [ "${{ inputs.environment }}" = "production" ]; then
+            deploy_environment=production
+            api_stage_name=prod
+            tf_state_key=drift/production/terraform.tfstate
+            tf_vars_file=environments/production.tfvars
+          elif [ "${{ inputs.environment }}" = "dev" ]; then
+            deploy_environment=dev
+            api_stage_name=dev
+            tf_state_key=drift/dev/terraform.tfstate
+            tf_vars_file=environments/dev.tfvars
+          else
+            deploy_environment=staging
+            api_stage_name=staging
+            tf_state_key=drift/staging/terraform.tfstate
+            tf_vars_file=environments/staging.tfvars
+          fi
+          {
+            echo "DEPLOY_ENVIRONMENT=${deploy_environment}"
+            echo "API_STAGE_NAME=${api_stage_name}"
+            echo "TF_STATE_KEY=${tf_state_key}"
+            echo "TF_VARS_FILE=${tf_vars_file}"
+            echo "TF_VAR_environment=${deploy_environment}"
+            echo "TF_VAR_api_stage_name=${api_stage_name}"
+          } >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pre-deploy tests
+        run: |
+          mkdir -p test-results
+          set -o pipefail
+          python -m pytest services/ tests/ \
+            --cov=backend \
+            --cov=services \
+            --cov=shared \
+            --cov-report=json:test-results/deploy-coverage.json \
+            --junitxml=test-results/deploy-pytest.xml \
+            2>&1 | tee test-results/deploy-pytest-log.txt
+          python scripts/ci_pytest_artifact_digest.py \
+            test-results/deploy-pytest.xml test-results/deploy-pytest-digest
+          python -m services.testing_service.app.runner \
+            --mode local \
+            --report-path test-results/testing-service-predeploy-report.md \
+            --pdf-report-path test-results/testing-service-predeploy-report.pdf \
+            --json-report-path test-results/testing-service-predeploy-run.json \
+            --junit-path test-results/deploy-pytest.xml \
+            --coverage-json-path test-results/deploy-coverage.json \
+            --log-excerpt-path test-results/deploy-pytest-log.txt
+
+      - name: Upload pre-deploy test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-precheck-artifacts
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Terraform apply shared network (single NAT, VPC endpoints, shared ECR)
+        if: ${{ !inputs.skip_shared_network_apply }}
+        run: |
+          cd infrastructure/terraform/network
+          env -u TF_CLI_ARGS_init -u TF_CLI_ARGS terraform init -reconfigure \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET || vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=drift/network/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_LOCK_TABLE || vars.TF_LOCK_TABLE }}" \
+            -backend-config=encrypt=true
+          env -u TF_CLI_ARGS_init -u TF_CLI_ARGS terraform apply -auto-approve -input=false
+        env:
+          TF_IN_AUTOMATION: "true"
+          TF_INPUT: "0"
+
+      - name: Skip notice (shared network apply)
+        if: ${{ inputs.skip_shared_network_apply }}
+        run: |
+          echo "Skipped shared network Terraform apply (skip_shared_network_apply=true)."
+          echo "ECR bootstrap and app Terraform still run; ensure VPC/subnets already exist in state."
+
+      # Inline (not Makefile): GITHUB_ENV sets TF_CLI_ARGS_init for the *app* backend; Make-based
+      # terraform-bootstrap-ecr is easy to run without the latest Makefile on the branch.
+      - name: Bootstrap ECR (shared repository drift-backend)
+        run: |
+          set -euo pipefail
+          cd infrastructure/terraform/network
+          : "${TF_VAR_terraform_state_bucket:?set TF_VAR_terraform_state_bucket}"
+          : "${TF_LOCK_TABLE:?set TF_LOCK_TABLE}"
+          env -u TF_CLI_ARGS_init -u TF_CLI_ARGS terraform init -reconfigure \
+            -backend-config="bucket=${TF_VAR_terraform_state_bucket}" \
+            -backend-config="key=drift/network/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="dynamodb_table=${TF_LOCK_TABLE}" \
+            -backend-config=encrypt=true
+          if ! terraform state show aws_ecr_repository.backend >/dev/null 2>&1 && \
+             aws ecr describe-repositories --region "${AWS_REGION}" --repository-names drift-backend >/dev/null 2>&1; then
+            env -u TF_CLI_ARGS_init -u TF_CLI_ARGS terraform import aws_ecr_repository.backend drift-backend
+          fi
+          env -u TF_CLI_ARGS_init -u TF_CLI_ARGS terraform apply -target=aws_ecr_repository.backend -auto-approve -input=false
+        env:
+          TF_IN_AUTOMATION: "true"
+          TF_INPUT: "0"
+
+      - name: Build and push image
+        run: make docker-push IMAGE_TAG=${IMAGE_TAG} ENVIRONMENT=${DEPLOY_ENVIRONMENT}
+
+      # App backend only here — never set TF_CLI_ARGS_init in GITHUB_ENV (Terraform merges it into *every* init, including network).
+      - name: Apply Terraform
+        run: make terraform-apply IMAGE_TAG=${IMAGE_TAG} ENVIRONMENT=${DEPLOY_ENVIRONMENT} API_STAGE_NAME=${API_STAGE_NAME}
+        env:
+          TF_IN_AUTOMATION: "true"
+          TF_INPUT: "0"
+          TF_CLI_ARGS_init: "-backend-config=bucket=${{ secrets.TF_STATE_BUCKET || vars.TF_STATE_BUCKET }} -backend-config=key=${{ env.TF_STATE_KEY }} -backend-config=region=${{ env.AWS_REGION }} -backend-config=dynamodb_table=${{ secrets.TF_LOCK_TABLE || vars.TF_LOCK_TABLE }} -backend-config=encrypt=true"
+          TF_CLI_ARGS_apply: "-auto-approve -input=false"
+
+      - name: Run database migrations
+        run: make db-migrate ENVIRONMENT=${DEPLOY_ENVIRONMENT}
+
+      - name: Resolve deployed API base URL
+        run: |
+          echo "DEPLOYED_API_BASE_URL=$(cd infrastructure/terraform && terraform output -raw api_base_url)" >> "$GITHUB_ENV"
+
+      - name: Run post-deploy smoke tests
+        run: |
+          python -m services.testing_service.app.runner \
+            --mode smoke \
+            --base-url "${DEPLOYED_API_BASE_URL}" \
+            --report-path test-results/testing-service-smoke-report.md \
+            --pdf-report-path test-results/testing-service-smoke-report.pdf \
+            --json-report-path test-results/testing-service-smoke-run.json
+
+      - name: Upload post-deploy smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-smoke-artifacts
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 14

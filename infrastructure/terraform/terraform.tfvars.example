@@ -1,0 +1,18 @@
+project_name      = "drift"
+environment       = "dev"
+aws_region        = "ap-southeast-2"
+api_stage_name    = "dev"
+
+# Same S3 bucket as your backend config (used to read shared network state).
+terraform_state_bucket = "your-terraform-state-bucket"
+
+db_name           = "drift"
+db_username       = "drift_admin"
+db_instance_class = "db.t4g.micro"
+auth_secret_key   = "replace-me-with-a-long-random-secret"
+cors_origins      = "http://localhost:5173,http://localhost:3000"
+auth_access_token_ttl_minutes = 1440
+
+# See infrastructure/terraform/environments/ for dev, staging, and production profiles.
+# Leave blank to use the shared ECR repository URL with the latest tag after you push the image.
+lambda_image_uri = ""

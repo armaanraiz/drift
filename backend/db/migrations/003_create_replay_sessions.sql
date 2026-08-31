@@ -1,0 +1,34 @@
+CREATE TABLE IF NOT EXISTS replay_sessions (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    asset VARCHAR(16) NOT NULL,
+    timeframe VARCHAR(16) NOT NULL DEFAULT '1d',
+    start_index INTEGER NOT NULL DEFAULT 0,
+    current_index INTEGER NOT NULL DEFAULT 0,
+    status VARCHAR(16) NOT NULL DEFAULT 'not_started',
+    starting_balance DOUBLE PRECISION NOT NULL DEFAULT 10000,
+    current_balance DOUBLE PRECISION NOT NULL DEFAULT 10000,
+    position_size DOUBLE PRECISION NOT NULL DEFAULT 0,
+    position_entry_price DOUBLE PRECISION,
+    realized_pnl DOUBLE PRECISION NOT NULL DEFAULT 0,
+    trade_count INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    losses INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ended_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS replay_trades (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    session_id BIGINT NOT NULL REFERENCES replay_sessions(id) ON DELETE CASCADE,
+    side VARCHAR(8) NOT NULL,
+    quantity DOUBLE PRECISION NOT NULL,
+    price DOUBLE PRECISION NOT NULL,
+    realized_pnl DOUBLE PRECISION NOT NULL DEFAULT 0,
+    candle_index INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS ix_replay_sessions_user_id ON replay_sessions (user_id);
+CREATE INDEX IF NOT EXISTS ix_replay_trades_session_id ON replay_trades (session_id);

@@ -1,0 +1,1 @@
+{"statusCode": 200, "body": {"status": "ok", "applied_migrations": ["001_create_market_data.sql", "002_create_users.sql"]}}

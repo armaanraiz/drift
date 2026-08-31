@@ -1,0 +1,15 @@
+.cursor
+.git
+.github
+.pytest_cache
+.ruff_cache
+.terraform
+.venv
+frontend
+node_modules
+tests
+**/__pycache__
+**/*.pyc
+docker-compose.yml
+frontend/dist
+infrastructure/terraform/.terraform

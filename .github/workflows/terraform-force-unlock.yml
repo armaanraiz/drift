@@ -1,0 +1,79 @@
+# Clears a stale DynamoDB state lock when a run was cancelled or crashed mid-apply.
+# Paste the Lock ID from the Terraform error into the workflow input.
+
+name: Terraform force-unlock
+
+on:
+  workflow_dispatch:
+    inputs:
+      state:
+        description: Which state file was locked
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - production
+          - network
+      lock_id:
+        description: Lock ID from the error (e.g. 1ba42356-12d2-f063-d4f2-26d39bfb7e08)
+        required: true
+        type: string
+
+jobs:
+  unlock:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      AWS_REGION: ap-southeast-2
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve backend path
+        id: backend
+        run: |
+          case "${{ inputs.state }}" in
+            dev)
+              echo "tf_dir=infrastructure/terraform" >> "$GITHUB_OUTPUT"
+              echo "tf_key=drift/dev/terraform.tfstate" >> "$GITHUB_OUTPUT"
+              ;;
+            staging)
+              echo "tf_dir=infrastructure/terraform" >> "$GITHUB_OUTPUT"
+              echo "tf_key=drift/staging/terraform.tfstate" >> "$GITHUB_OUTPUT"
+              ;;
+            production)
+              echo "tf_dir=infrastructure/terraform" >> "$GITHUB_OUTPUT"
+              echo "tf_key=drift/production/terraform.tfstate" >> "$GITHUB_OUTPUT"
+              ;;
+            network)
+              echo "tf_dir=infrastructure/terraform/network" >> "$GITHUB_OUTPUT"
+              echo "tf_key=drift/network/terraform.tfstate" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Terraform init
+        working-directory: ${{ steps.backend.outputs.tf_dir }}
+        run: |
+          terraform init -reconfigure \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET || vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ steps.backend.outputs.tf_key }}" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_LOCK_TABLE || vars.TF_LOCK_TABLE }}" \
+            -backend-config=encrypt=true
+
+      - name: Force unlock
+        working-directory: ${{ steps.backend.outputs.tf_dir }}
+        run: terraform force-unlock -force "${{ inputs.lock_id }}"

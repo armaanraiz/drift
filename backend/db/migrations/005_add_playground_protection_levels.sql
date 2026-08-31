@@ -1,0 +1,12 @@
+ALTER TABLE replay_sessions
+    ADD COLUMN IF NOT EXISTS stop_loss_price DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS take_profit_price DOUBLE PRECISION;
+
+ALTER TABLE replay_trades
+    ADD COLUMN IF NOT EXISTS trigger_reason VARCHAR(24) NOT NULL DEFAULT 'manual',
+    ADD COLUMN IF NOT EXISTS stop_loss_price DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS take_profit_price DOUBLE PRECISION;
+
+ALTER TABLE replay_orders
+    ADD COLUMN IF NOT EXISTS stop_loss_price DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS take_profit_price DOUBLE PRECISION;
